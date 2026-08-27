@@ -1,11 +1,24 @@
 const fs = require('fs/promises');
 const path = require('path');
 const cheerio = require('cheerio');
+const { z } = require('zod');
 
 const CACHE_DIR = path.join(__dirname, '../cache');
-const BOOKS_CACHE_DIR = path.join(CACHE_DIR, 'books');
+const OUTPUT_DIR = path.join(__dirname, '../output');
 const START_URL = 'https://books.toscrape.com/catalogue/page-1.html';
 const USER_AGENT = 'FlyRankInternship-A9/1.0 (+https://github.com/ahmetozcan07/The-polite-scraper)';
+
+const bookSchema = z.object({
+  title: z.string().min(1),
+  product_url: z.string().url(),
+  price_text: z.string(),
+  price_gbp: z.number().positive(),
+  availability_text: z.string(),
+  rating_text: z.string().nullable(),
+  description: z.string().nullable(),
+  source_page: z.string().url(),
+  fetched_at: z.string()
+});
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -76,24 +89,25 @@ async function scrapePipeline() {
   }
 
   const uniqueBooks = Array.from(new Map(bookMetaList.map(item => [item.product_url, item])).values());
-  console.log(`\nDiscovered unique books: ${uniqueBooks.length}`);
+  console.log(`Discovered unique books: ${uniqueBooks.length}`);
 
-  let rawRecords = [];
-  let fetchedCount = 0;
+  let validRecords = [];
+  let errorRecords = [];
 
   for (const book of uniqueBooks) {
     const urlParts = book.product_url.split('/');
     const safeFilename = urlParts[urlParts.length - 2] + '.html';
 
     const { html, cached } = await fetchPolitely(book.product_url, 'books', safeFilename);
-    fetchedCount++;
-
     if (!html) continue;
 
     const $ = cheerio.load(html);
 
     const title = $('article.product_page h1').text().trim();
     const price_text = $('article.product_page .price_color').text().trim();
+    
+    const price_gbp = parseFloat(price_text.replace('£', '').trim());
+
     const availability_text = $('article.product_page .availability').text().trim();
     
     const starClass = $('article.product_page .star-rating').attr('class') || '';
@@ -107,6 +121,7 @@ async function scrapePipeline() {
       title,
       product_url: book.product_url,
       price_text,
+      price_gbp,
       availability_text,
       rating_text,
       description,
@@ -114,16 +129,38 @@ async function scrapePipeline() {
       fetched_at: new Date().toISOString()
     };
 
-    rawRecords.push(rawRecord);
+    const result = bookSchema.safeParse(rawRecord);
+
+    if (result.success) {
+      validRecords.push(result.data);
+    } else {
+      errorRecords.push({
+        record: rawRecord,
+        errors: result.error.format()
+      });
+    }
 
     if (!cached) {
       await delay(500);
     }
   }
 
-  console.log(`detail_pages = ${rawRecords.length}`);
-  console.log("\n--- Örnek Ham Kayıt (Raw Record) ---");
-  console.log(JSON.stringify(rawRecords[0], null, 2));
+  await fs.mkdir(OUTPUT_DIR, { recursive: true });
+
+  await fs.writeFile(
+    path.join(OUTPUT_DIR, 'books.json'),
+    JSON.stringify(validRecords, null, 2),
+    'utf-8'
+  );
+
+  await fs.writeFile(
+    path.join(OUTPUT_DIR, 'errors.json'),
+    JSON.stringify(errorRecords, null, 2),
+    'utf-8'
+  );
+
+  console.log(`Valid records stored: ${validRecords.length}`);
+  console.log(`Error records stored: ${errorRecords.length}`);
 }
 
 scrapePipeline();

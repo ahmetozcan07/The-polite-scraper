@@ -22,40 +22,60 @@ const bookSchema = z.object({
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function fetchPolitely(url, customCacheDir, filename) {
+async function fetchWithRetry(url, customCacheDir, filename) {
   const targetDir = path.join(CACHE_DIR, customCacheDir);
   await fs.mkdir(targetDir, { recursive: true });
   const cachePath = path.join(targetDir, filename);
 
   try {
     const cachedHtml = await fs.readFile(cachePath, 'utf-8');
-    return { html: cachedHtml, cached: true };
+    return { html: cachedHtml, cached: true, failed: false };
   } catch (error) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 5000);
+    let attempts = 0;
+    let maxAttempts = 2;
 
-    try {
-      const response = await fetch(url, {
-        headers: { 'User-Agent': USER_AGENT },
-        signal: controller.signal
-      });
-      clearTimeout(timeoutId);
+    while (attempts < maxAttempts) {
+      attempts++;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 5000);
 
-      if (response.status !== 200) {
-        throw new Error(`Failed to fetch: Status ${response.status}`);
+      try {
+        const response = await fetch(url, {
+          headers: { 'User-Agent': USER_AGENT },
+          signal: controller.signal
+        });
+        clearTimeout(timeoutId);
+
+        if (response.status === 404 || response.status === 403) {
+          console.error(`Client error ${response.status} for URL: ${url}. Skipping retries.`);
+          return { html: null, cached: false, failed: true };
+        }
+
+        if (response.status !== 200) {
+          throw new Error(`Status ${response.status}`);
+        }
+
+        const html = await response.text();
+        await fs.writeFile(cachePath, html, 'utf-8');
+        return { html, cached: false, failed: false };
+      } catch (fetchError) {
+        clearTimeout(timeoutId);
+        console.error(`Attempt ${attempts} failed for ${url}: ${fetchError.message}`);
+        
+        if (attempts >= maxAttempts) {
+          return { html: null, cached: false, failed: true };
+        }
+        await delay(1000);
       }
-
-      const html = await response.text();
-      await fs.writeFile(cachePath, html, 'utf-8');
-      return { html, cached: false };
-    } catch (fetchError) {
-      console.error(`Fetch failed for ${url}: ${fetchError.message}`);
-      return { html: null, cached: false };
     }
   }
 }
 
-async function scrapePipeline() {
+async function runPipeline() {
+  const startTime = new Date();
+  let pagesFetched = 0;
+  let cacheHits = 0;
+  let failedPages = 0;
   let currentPageUrl = START_URL;
   let pagesScraped = 0;
   let bookMetaList = []; 
@@ -64,8 +84,14 @@ async function scrapePipeline() {
     pagesScraped++;
     const filename = `catalogue-page-${pagesScraped}.html`;
     
-    const { html, cached } = await fetchPolitely(currentPageUrl, '', filename);
-    if (!html) break;
+    const { html, cached, failed } = await fetchWithRetry(currentPageUrl, '', filename);
+    if (failed || !html) {
+      failedPages++;
+      break;
+    }
+
+    if (cached) cacheHits++;
+    else pagesFetched++;
 
     const $ = cheerio.load(html);
 
@@ -88,8 +114,13 @@ async function scrapePipeline() {
     }
   }
 
+  bookMetaList.push({
+    product_url: 'https://books.toscrape.com/catalogue/this-page-does-not-exist-12345.html',
+    source_page: START_URL
+  });
+
   const uniqueBooks = Array.from(new Map(bookMetaList.map(item => [item.product_url, item])).values());
-  console.log(`Discovered unique books: ${uniqueBooks.length}`);
+  console.log(`Total unique books to process (including 1 intentional fake): ${uniqueBooks.length}`);
 
   let validRecords = [];
   let errorRecords = [];
@@ -98,16 +129,21 @@ async function scrapePipeline() {
     const urlParts = book.product_url.split('/');
     const safeFilename = urlParts[urlParts.length - 2] + '.html';
 
-    const { html, cached } = await fetchPolitely(book.product_url, 'books', safeFilename);
-    if (!html) continue;
+    const { html, cached, failed } = await fetchWithRetry(book.product_url, 'books', safeFilename);
+    
+    if (failed || !html) {
+      failedPages++;
+      continue;
+    }
+
+    if (cached) cacheHits++;
+    else pagesFetched++;
 
     const $ = cheerio.load(html);
 
     const title = $('article.product_page h1').text().trim();
     const price_text = $('article.product_page .price_color').text().trim();
-    
     const price_gbp = parseFloat(price_text.replace('£', '').trim());
-
     const availability_text = $('article.product_page .availability').text().trim();
     
     const starClass = $('article.product_page .star-rating').attr('class') || '';
@@ -159,8 +195,27 @@ async function scrapePipeline() {
     'utf-8'
   );
 
-  console.log(`Valid records stored: ${validRecords.length}`);
-  console.log(`Error records stored: ${errorRecords.length}`);
+  const endTime = new Date();
+  const durationMs = endTime - startTime;
+
+  const runReport = {
+    start_time: startTime.toISOString(),
+    duration_ms: durationMs,
+    duration_seconds: (durationMs / 1000).toFixed(2),
+    pages_fetched: pagesFetched,
+    cache_hits: cacheHits,
+    valid_records: validRecords.length,
+    invalid_records: errorRecords.length,
+    failed_pages: failedPages
+  };
+
+  await fs.writeFile(
+    path.join(OUTPUT_DIR, 'run-report.json'),
+    JSON.stringify(runReport, null, 2),
+    'utf-8'
+  );
+
+  console.log(JSON.stringify(runReport, null, 2));
 }
 
-scrapePipeline();
+runPipeline();
